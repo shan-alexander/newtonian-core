@@ -2,7 +2,9 @@
 //!
 //! Score *kinds*, extra bits, and play *kinds* are Rust ([`Catalog`]). The
 //! document may change sticky/period, `enabled_by`, which exact chords exist,
-//! and numeric knobs. Unknown names fail at Fold, not at `step`. YAML uses
+//! and numeric knobs. Unknown names fail at Fold, not at `step`, and
+//! so do unknown fields: a misspelled `enabled_by` or `observe_only` is an
+//! error, never an ungated score or a live sleeve. YAML uses
 //! `serde_yaml` 0.9 (MSRV 1.80); TOML is `toml` 0.8.
 //!
 //! rustbrain: [[docs/adr/0018-fold-yaml-once-never-interpret-topology]]
@@ -71,7 +73,7 @@ pub struct Sleeve<P> {
 /// Why Fold refused a document. Never returned from [`crate::step_entity`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum FoldError {
-    /// YAML/TOML did not deserialize.
+    /// YAML/TOML did not deserialize, or has a field Fold does not know.
     Parse(String),
     /// Document named a score/extra/play/knob not in the catalog (new *kind* = rustc).
     UnknownName(String),
@@ -380,6 +382,7 @@ impl<P> Policy<P> {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawDoc {
     #[serde(default)]
     scores: BTreeMap<String, RawScore>,
@@ -388,6 +391,7 @@ struct RawDoc {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawScore {
     #[serde(default = "default_period")]
     period: u64,
@@ -406,6 +410,7 @@ fn default_period() -> u64 {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawSleeve {
     when_exactly: Vec<String>,
     play: String,
@@ -487,6 +492,35 @@ sleeves:
         assert_eq!(fire.play, Play::Fire);
         assert_eq!(fire.knobs.get(power), Some(0.8));
         assert!(!fire.observe_only);
+    }
+
+    #[test]
+    fn misspelled_fields_fail_instead_of_being_ignored() {
+        // Each typo used to fold cleanly and drop a safety setting: the parent
+        // gate, the observe-only flag, or the whole score table.
+        for (src, typo) in [
+            (
+                "[scores.OnTarget]\nenable_by = [\"HighConf\"]\n",
+                "enable_by",
+            ),
+            (
+                "[[sleeves]]\nwhen_exactly = [\"Engage\"]\nplay = \"Fire\"\nobserve_olny = true\n",
+                "observe_olny",
+            ),
+            ("[score.HighConf]\nsticky = 4\n", "score"),
+        ] {
+            match cat().fold_toml(src) {
+                Err(FoldError::Parse(msg)) => {
+                    assert!(
+                        msg.contains(&alloc::format!("unknown field `{typo}`")),
+                        "{msg}"
+                    )
+                }
+                other => panic!("{typo}: expected a parse error, got {other:?}"),
+            }
+        }
+        let yaml = "scores:\n  OnTarget:\n    enable_by: [HighConf]\n";
+        assert!(matches!(cat().fold_yaml(yaml), Err(FoldError::Parse(_))));
     }
 
     #[test]

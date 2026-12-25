@@ -39,6 +39,7 @@ Topology of **truth kinds** = types. Topology of **plays** = data. Numbers = dat
 ## Consequences
 
 - A new boolean the designer needs (`ParryWindow`) is a rustc change. A new speed on `DiveAttack` is a file change. That is the product contract.
+- Fold refuses fields it does not know, at every level of the document. A typo in `enabled_by` or `observe_only` must not remove a safety setting in silence. Host settings such as limits need their own document.
 - Reviewers reject PRs that parse YAML inside `step_entity`.
 
 ## Related
