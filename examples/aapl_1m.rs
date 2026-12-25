@@ -912,12 +912,16 @@ fn main() {
             let step = IntentionMachine::apply(&mut rt, stance);
             if *rt.machine() != desk_before {
                 chart_changes += 1;
-                if chart_prints < 12 {
-                    print_chart(&desk_before, &rt, &step.cmd);
-                    chart_prints += 1;
-                } else if chart_prints == 12 {
-                    println!("  … further chart edges omitted (see footer counts)\n");
-                    chart_prints += 1;
+                match chart_prints {
+                    0..=11 => {
+                        print_chart(&desk_before, &rt, &step.cmd);
+                        chart_prints += 1;
+                    }
+                    12 => {
+                        println!("  … further chart edges omitted (see footer counts)\n");
+                        chart_prints += 1;
+                    }
+                    _ => {}
                 }
             }
             for atom in step.cmd.iter().copied() {

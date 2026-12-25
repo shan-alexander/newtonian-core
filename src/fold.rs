@@ -306,13 +306,13 @@ impl<P: Clone> Catalog<P> {
         }
         let mut plays = BTreeMap::new();
         for (n, _) in &self.plays {
-            if !plays.insert(*n, ()).is_none() {
+            if plays.insert(*n, ()).is_some() {
                 return Err(FoldError::DuplicateName((*n).into()));
             }
         }
         let mut knobs = BTreeMap::new();
         for n in &self.knobs {
-            if !knobs.insert(*n, ()).is_none() {
+            if knobs.insert(*n, ()).is_some() {
                 return Err(FoldError::DuplicateName((*n).into()));
             }
         }
@@ -518,6 +518,18 @@ play = "Fire"
             )
             .unwrap_err();
         assert_eq!(err, FoldError::DuplicateKey);
+    }
+
+    #[test]
+    fn duplicate_catalog_names_fail_for_every_kind() {
+        for (dup, name) in [
+            (cat().score("Engage", ScoreId::new(9)), "Engage"),
+            (cat().play("Fire", Play::Fire), "Fire"),
+            (cat().knob("power"), "power"),
+        ] {
+            let err = dup.fold_toml(TOML).unwrap_err();
+            assert_eq!(err, FoldError::DuplicateName(name.into()));
+        }
     }
 
     #[test]
