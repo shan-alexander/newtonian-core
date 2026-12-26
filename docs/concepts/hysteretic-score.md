@@ -12,7 +12,7 @@ Each score has:
 - a raw predicate of beliefs (and maybe Newton config),
 - **enablement** — may be gated by a parent ([[docs/concepts/enablement-dag]]),
 - **stickiness** — stays in-play while raw is false, on **its** clock,
-- **max_age** — cap on total in-play own-ticks (`0` = no cap),
+- **max_age** — cap on total in-play own-ticks (`0` = no cap); past it the score stays off until raw falls,
 - **disarm_mask** — any of these already in-play score bits force off,
 - disable / enablement rules.
 

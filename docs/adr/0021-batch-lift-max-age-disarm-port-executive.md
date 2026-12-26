@@ -21,7 +21,7 @@ The Executive pulse was named in comments only.
 ## Decision
 
 - [`Lifted::Batch`](symbol:Lifted) (`alloc`) is zero or more `Msg`s this pulse. `into_msgs` is the consumption API. Lift remains pure; the Executive applies each `Msg` in order.
-- [`ScoreSpec::max_age`](symbol:ScoreSpec): own-ticks of in-play life. `0` = no cap. Count includes the rising pulse.
+- [`ScoreSpec::max_age`](symbol:ScoreSpec): own-ticks of in-play life. `0` = no cap. Count includes the rising pulse. An expired score stays off while raw holds; the cap re-arms when raw falls.
 - [`ScoreSpec::disarm_mask`](symbol:ScoreSpec): if any of these **already in-play score bits** are set, force this score off (sticky and age discarded). Same DAG as enablement: disarm bits must have lower [`ScoreId`](symbol:ScoreId). Extra / Newton bits do not disarm (author a score).
 - [`PortExecutive`](symbol:PortExecutive): lift → apply each msg → admit each cmd. No I/O, no kernel `step_entity`, no belief `revise`. Host still owns ingest, skills, and sleeve ROM.
 
