@@ -78,6 +78,8 @@ pub enum FoldError {
     /// Document named a score/extra/play/knob not in the catalog (new *kind* = rustc).
     UnknownName(String),
     /// Same name registered twice in the catalog, or as both score and extra.
+    /// Also two names registered on one key bit; the text then has both names
+    /// and the bit.
     DuplicateName(String),
     /// Two sleeves interned to the same exact key.
     DuplicateKey,
@@ -159,13 +161,14 @@ impl<P> Catalog<P> {
         }
     }
 
-    /// Register a score *kind*. Duplicate names fail at Fold.
+    /// Register a score *kind*. Duplicate names and duplicate ids fail at Fold.
     pub fn score(mut self, name: &'static str, id: ScoreId) -> Self {
         self.scores.push((name, id));
         self
     }
 
     /// Register a host extra bit (Newton `project()`, a mode, …). `bit >= SCORE_WIDTH`.
+    /// Each extra needs its own bit; two names on one bit fail at Fold.
     pub fn extra(mut self, name: &'static str, bit: u32) -> Self {
         self.extras.push((name, bit));
         self
@@ -287,6 +290,14 @@ impl<P: Clone> Catalog<P> {
 
     fn check_catalog(&self) -> Result<(), FoldError> {
         let mut seen = BTreeMap::new();
+        // Scores and extras have separate ranges, so one map covers both.
+        let mut bits = BTreeMap::new();
+        let mut claim = |name: &'static str, bit: u32| match bits.insert(bit, name) {
+            Some(first) => Err(FoldError::DuplicateName(alloc::format!(
+                "{first} and {name} share bit {bit}"
+            ))),
+            None => Ok(()),
+        };
         for (n, id) in &self.scores {
             if id.bit() >= SCORE_WIDTH {
                 return Err(FoldError::ScoreIdRange((*n).into()));
@@ -294,6 +305,7 @@ impl<P: Clone> Catalog<P> {
             if seen.insert(*n, "score").is_some() {
                 return Err(FoldError::DuplicateName((*n).into()));
             }
+            claim(n, id.bit())?;
         }
         for (n, bit) in &self.extras {
             if *bit < SCORE_WIDTH || *bit >= 128 {
@@ -305,6 +317,7 @@ impl<P: Clone> Catalog<P> {
             if seen.insert(*n, "extra").is_some() {
                 return Err(FoldError::DuplicateName((*n).into()));
             }
+            claim(n, *bit)?;
         }
         let mut plays = BTreeMap::new();
         for (n, _) in &self.plays {
@@ -563,6 +576,22 @@ play = "Fire"
         ] {
             let err = dup.fold_toml(TOML).unwrap_err();
             assert_eq!(err, FoldError::DuplicateName(name.into()));
+        }
+    }
+
+    #[test]
+    fn two_catalog_names_on_one_bit_are_refused() {
+        // Two extras on bit 64 used to fold: a sleeve authored for "Retreat"
+        // then also matched "Engage", because both are the same key bit.
+        for (dup, bit) in [
+            (cat().extra("Retreat", SCORE_WIDTH), "bit 64"),
+            (cat().score("Retreat", ScoreId::new(1)), "bit 1"),
+        ] {
+            let err = dup.fold_toml(TOML).unwrap_err();
+            let FoldError::DuplicateName(msg) = &err else {
+                panic!("expected DuplicateName, got {err:?}");
+            };
+            assert!(msg.contains("Retreat") && msg.contains(bit), "{msg}");
         }
     }
 
