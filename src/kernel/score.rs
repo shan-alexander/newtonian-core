@@ -13,7 +13,8 @@ use crate::kernel::key::{Key, Pulse, ScoreId, SCORE_WIDTH};
 /// specs (strictly increasing [`ScoreId`]). Parent off → this score is forced
 /// off this pulse (sticky discarded).
 ///
-/// [`ScoreSpec::max_age`] caps total in-play own-ticks. [`ScoreSpec::disarm_mask`]:
+/// [`ScoreSpec::max_age`] caps total in-play own-ticks; an expired score stays off
+/// until raw falls. [`ScoreSpec::disarm_mask`]:
 /// any of those **already in-play** score bits force this score off.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ScoreSpec {
@@ -26,6 +27,10 @@ pub struct ScoreSpec {
     /// `0` means combinatorial (raw false → off this pulse).
     pub sticky: u16,
     /// Max own-ticks in-play (rising pulse counts as 1). `0` = no cap.
+    ///
+    /// Past the cap the score is off and sticky is dropped. If raw is still true it
+    /// stays off: the cap re-arms when raw falls, or when enablement or a disarm
+    /// forces the score off.
     pub max_age: u16,
     /// Parent bits that must already be in-play. [`Key::EMPTY`] = always enabled.
     pub enable_mask: Key,
@@ -60,6 +65,22 @@ impl ScoreSpec {
     }
 
     /// Cap in-play own-ticks (including the rising pulse). `0` = no cap.
+    ///
+    /// ```
+    /// use newtonian_core::{eval_scores, EntityState, Key, Pulse, ScoreId, ScoreSpec};
+    ///
+    /// let hot = ScoreId::new(0);
+    /// let specs = [ScoreSpec::new(hot).with_max_age(2)];
+    /// let mut state = EntityState::new();
+    /// let mut on = |raw, tick| eval_scores(&specs, &mut state, raw, Pulse::new(tick)).has(hot);
+    ///
+    /// assert!(on(Key::bit(hot), 0));
+    /// assert!(on(Key::bit(hot), 1));
+    /// assert!(!on(Key::bit(hot), 2)); // cap passed
+    /// assert!(!on(Key::bit(hot), 3)); // raw is still true: stays off
+    /// assert!(!on(Key::EMPTY, 4)); // raw falls: the cap re-arms
+    /// assert!(on(Key::bit(hot), 5));
+    /// ```
     pub const fn with_max_age(mut self, max_age: u16) -> Self {
         self.max_age = max_age;
         self
@@ -233,7 +254,11 @@ pub fn eval_scores(specs: &[ScoreSpec], state: &mut EntityState, raw: Key, pulse
         if on {
             if spec.max_age > 0 && state.live_ticks[i] > spec.max_age {
                 state.sticky_left[i] = 0;
-                state.live_ticks[i] = 0;
+                // While raw holds, keep the expired age: a reset would read as a
+                // fresh rise next pulse and put the score straight back in play.
+                if !raw.has(spec.id) {
+                    state.live_ticks[i] = 0;
+                }
             } else {
                 in_play.set(spec.id);
             }
@@ -282,6 +307,43 @@ mod tests {
             eval_scores(&specs, &mut state, raw, Pulse::new(2)).is_empty(),
             "live_ticks 3 > max_age 2"
         );
+    }
+
+    #[test]
+    fn expired_score_stays_off_until_raw_falls() {
+        // The own clock is slower than the pulse: ticks 0..20 are own ticks 0 and 1.
+        let specs = [ScoreSpec::new(A)
+            .with_period(10)
+            .with_max_age(2)
+            .with_sticky(3)];
+        let mut state = EntityState::new();
+        let raw = Key::bit(A);
+        for tick in 0..20 {
+            let in_play = eval_scores(&specs, &mut state, raw, Pulse::new(tick));
+            assert_eq!(in_play, raw, "tick {tick} is within the cap");
+        }
+        for tick in 20..100 {
+            let in_play = eval_scores(&specs, &mut state, raw, Pulse::new(tick));
+            assert!(in_play.is_empty(), "tick {tick}: raw never fell");
+        }
+
+        // Raw falls: no sticky is left to hold the score, and the cap re-arms.
+        assert!(eval_scores(&specs, &mut state, Key::EMPTY, Pulse::new(100)).is_empty());
+        assert_eq!(eval_scores(&specs, &mut state, raw, Pulse::new(101)), raw);
+    }
+
+    #[test]
+    fn score_that_expires_on_sticky_restarts_on_the_next_raw() {
+        let specs = [ScoreSpec::new(A).with_max_age(2).with_sticky(8)];
+        let mut state = EntityState::new();
+        let raw = Key::bit(A);
+        assert_eq!(eval_scores(&specs, &mut state, raw, Pulse::new(0)), raw);
+        assert_eq!(
+            eval_scores(&specs, &mut state, Key::EMPTY, Pulse::new(1)),
+            raw
+        );
+        assert!(eval_scores(&specs, &mut state, Key::EMPTY, Pulse::new(2)).is_empty());
+        assert_eq!(eval_scores(&specs, &mut state, raw, Pulse::new(3)), raw);
     }
 
     #[test]
