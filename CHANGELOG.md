@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - CI builds on Rust 1.80 again: `Cargo.lock` is now committed and holds dependency versions that support the stated MSRV. Newer releases of criterion's dependencies need edition 2024. Clippy errors on 1.80 are fixed.
 - Fold rejects unknown fields in a YAML/TOML policy with `FoldError::Parse`. A misspelled `enabled_by` or `observe_only` used to be ignored, which left a score ungated or an observe-only sleeve live. Any other extra field in the document is now refused too, including extra top-level sections.
+- Fold refuses a catalog with two names on one key bit, with `FoldError::DuplicateName` giving both names and the bit. Two extras on one bit used to fold, so a sleeve authored for one also matched the other. Two scores on one id used to fail as `EnablementOrder`, which blamed the document.
 
 ## [0.2.0] — 2026-08-30
 
