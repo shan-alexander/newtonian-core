@@ -10,6 +10,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - CI builds on Rust 1.80 again: `Cargo.lock` is now committed and holds dependency versions that support the stated MSRV. Newer releases of criterion's dependencies need edition 2024. Clippy errors on 1.80 are fixed.
+- Fold rejects unknown fields in a YAML/TOML policy with `FoldError::Parse`. A misspelled `enabled_by` or `observe_only` used to be ignored, which left a score ungated or an observe-only sleeve live. Any other extra field in the document is now refused too, including extra top-level sections.
+- Fold refuses a catalog with two names on one key bit, with `FoldError::DuplicateName` giving both names and the bit. Two extras on one bit used to fold, so a sleeve authored for one also matched the other. Two scores on one id used to fail as `EnablementOrder`, which blamed the document.
+- A score past `max_age` stays off until its raw classifier falls. The age used to reset at the cap, so with raw still true the score was off for one pulse and then back in play for another full `max_age`.
+- `sticky` holds a score for whole own ticks after its raw classifier was last true, however often the host pulses. With `period` above 1, the last held own tick used to end after one pulse: `period: 12, sticky: 1` could hold for one pulse instead of twelve. After a gap longer than the hold, the score used to be in play for one more pulse.
 
 ## [0.2.0] — 2026-08-30
 
