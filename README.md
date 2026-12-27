@@ -175,6 +175,12 @@ newton-machine = "0.2"
 
 MSRV **1.80**.
 
+Downstream crates do not get this repository's committed `Cargo.lock`. With feature `fold`, a fresh resolve picks the newest `indexmap`, and `indexmap` 2.12 and later need Rust 1.82 or later (2.14 and later need 1.85). To build on Rust 1.80, pin it in your own lockfile:
+
+```bash
+cargo update -p indexmap --precise 2.11.4
+```
+
 ## Examples (GitHub only)
 
 Not shipped on crates.io. Domain types stay in the example, not in this crate.
