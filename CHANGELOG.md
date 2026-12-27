@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Docs: the README says that downstream users on Rust 1.80 with feature `fold` must pin `indexmap` to 2.11.4, because newer `indexmap` releases need Rust 1.82 or later.
+
 ### Fixed
 
 - CI builds on Rust 1.80 again: `Cargo.lock` is now committed and holds dependency versions that support the stated MSRV. Newer releases of criterion's dependencies need edition 2024. Clippy errors on 1.80 are fixed.
