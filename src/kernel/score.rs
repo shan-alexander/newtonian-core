@@ -13,7 +13,8 @@ use crate::kernel::key::{Key, Pulse, ScoreId, SCORE_WIDTH};
 /// specs (strictly increasing [`ScoreId`]). Parent off → this score is forced
 /// off this pulse (sticky discarded).
 ///
-/// [`ScoreSpec::max_age`] caps total in-play own-ticks. [`ScoreSpec::disarm_mask`]:
+/// [`ScoreSpec::max_age`] caps total in-play own-ticks; an expired score stays off
+/// until raw falls. [`ScoreSpec::disarm_mask`]:
 /// any of those **already in-play** score bits force this score off.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ScoreSpec {
@@ -24,8 +25,15 @@ pub struct ScoreSpec {
     pub period: u64,
     /// Own-clock ticks the bit stays in-play after raw becomes false.
     /// `0` means combinatorial (raw false → off this pulse).
+    ///
+    /// Counted in whole own ticks from the last pulse with raw true, whether or
+    /// not the host pulses on every tick.
     pub sticky: u16,
     /// Max own-ticks in-play (rising pulse counts as 1). `0` = no cap.
+    ///
+    /// Past the cap the score is off and sticky is dropped. If raw is still true it
+    /// stays off: the cap re-arms when raw falls, or when enablement or a disarm
+    /// forces the score off.
     pub max_age: u16,
     /// Parent bits that must already be in-play. [`Key::EMPTY`] = always enabled.
     pub enable_mask: Key,
@@ -54,12 +62,42 @@ impl ScoreSpec {
     }
 
     /// Extra own-ticks of hold after raw falls.
+    ///
+    /// ```
+    /// use newtonian_core::{eval_scores, EntityState, Key, Pulse, ScoreId, ScoreSpec};
+    ///
+    /// let hot = ScoreId::new(0);
+    /// let specs = [ScoreSpec::new(hot).with_period(10).with_sticky(1)];
+    /// let mut state = EntityState::new();
+    /// let mut on = |raw, tick| eval_scores(&specs, &mut state, raw, Pulse::new(tick)).has(hot);
+    ///
+    /// assert!(on(Key::bit(hot), 9)); // own tick 0
+    /// assert!(on(Key::EMPTY, 10)); // own tick 1: held
+    /// assert!(on(Key::EMPTY, 19)); // still own tick 1
+    /// assert!(!on(Key::EMPTY, 20)); // own tick 2: off
+    /// ```
     pub const fn with_sticky(mut self, sticky: u16) -> Self {
         self.sticky = sticky;
         self
     }
 
     /// Cap in-play own-ticks (including the rising pulse). `0` = no cap.
+    ///
+    /// ```
+    /// use newtonian_core::{eval_scores, EntityState, Key, Pulse, ScoreId, ScoreSpec};
+    ///
+    /// let hot = ScoreId::new(0);
+    /// let specs = [ScoreSpec::new(hot).with_max_age(2)];
+    /// let mut state = EntityState::new();
+    /// let mut on = |raw, tick| eval_scores(&specs, &mut state, raw, Pulse::new(tick)).has(hot);
+    ///
+    /// assert!(on(Key::bit(hot), 0));
+    /// assert!(on(Key::bit(hot), 1));
+    /// assert!(!on(Key::bit(hot), 2)); // cap passed
+    /// assert!(!on(Key::bit(hot), 3)); // raw is still true: stays off
+    /// assert!(!on(Key::EMPTY, 4)); // raw falls: the cap re-arms
+    /// assert!(on(Key::bit(hot), 5));
+    /// ```
     pub const fn with_max_age(mut self, max_age: u16) -> Self {
         self.max_age = max_age;
         self
@@ -99,6 +137,8 @@ pub struct EntityState {
     in_play: Key,
     last_key: Key,
     had_hit: bool,
+    /// `0` = no hold. Otherwise own ticks of hold left, plus one, so that the last
+    /// held own tick runs to its end.
     sticky_left: [u16; SCORE_WIDTH as usize],
     live_ticks: [u16; SCORE_WIDTH as usize],
     last_period: [u64; SCORE_WIDTH as usize],
@@ -217,23 +257,28 @@ pub fn eval_scores(specs: &[ScoreSpec], state: &mut EntityState, raw: Key, pulse
         let mut on = false;
         if raw.has(spec.id) {
             state.live_ticks[i] = bump(state.live_ticks[i]);
-            state.sticky_left[i] = spec.sticky;
+            state.sticky_left[i] = match spec.sticky {
+                0 => 0,
+                n => n.saturating_add(1),
+            };
             on = true;
-        } else if state.sticky_left[i] > 0 {
+        } else if u64::from(state.sticky_left[i]) > delta {
             state.live_ticks[i] = bump(state.live_ticks[i]);
-            if delta > 0 {
-                let drop = core::cmp::min(delta, u64::from(state.sticky_left[i])) as u16;
-                state.sticky_left[i] -= drop;
-            }
+            state.sticky_left[i] -= delta as u16; // delta < sticky_left, so it fits
             on = true;
         } else {
+            state.sticky_left[i] = 0;
             state.live_ticks[i] = 0;
         }
 
         if on {
             if spec.max_age > 0 && state.live_ticks[i] > spec.max_age {
                 state.sticky_left[i] = 0;
-                state.live_ticks[i] = 0;
+                // While raw holds, keep the expired age: a reset would read as a
+                // fresh rise next pulse and put the score straight back in play.
+                if !raw.has(spec.id) {
+                    state.live_ticks[i] = 0;
+                }
             } else {
                 in_play.set(spec.id);
             }
@@ -285,6 +330,43 @@ mod tests {
     }
 
     #[test]
+    fn expired_score_stays_off_until_raw_falls() {
+        // The own clock is slower than the pulse: ticks 0..20 are own ticks 0 and 1.
+        let specs = [ScoreSpec::new(A)
+            .with_period(10)
+            .with_max_age(2)
+            .with_sticky(3)];
+        let mut state = EntityState::new();
+        let raw = Key::bit(A);
+        for tick in 0..20 {
+            let in_play = eval_scores(&specs, &mut state, raw, Pulse::new(tick));
+            assert_eq!(in_play, raw, "tick {tick} is within the cap");
+        }
+        for tick in 20..100 {
+            let in_play = eval_scores(&specs, &mut state, raw, Pulse::new(tick));
+            assert!(in_play.is_empty(), "tick {tick}: raw never fell");
+        }
+
+        // Raw falls: no sticky is left to hold the score, and the cap re-arms.
+        assert!(eval_scores(&specs, &mut state, Key::EMPTY, Pulse::new(100)).is_empty());
+        assert_eq!(eval_scores(&specs, &mut state, raw, Pulse::new(101)), raw);
+    }
+
+    #[test]
+    fn score_that_expires_on_sticky_restarts_on_the_next_raw() {
+        let specs = [ScoreSpec::new(A).with_max_age(2).with_sticky(8)];
+        let mut state = EntityState::new();
+        let raw = Key::bit(A);
+        assert_eq!(eval_scores(&specs, &mut state, raw, Pulse::new(0)), raw);
+        assert_eq!(
+            eval_scores(&specs, &mut state, Key::EMPTY, Pulse::new(1)),
+            raw
+        );
+        assert!(eval_scores(&specs, &mut state, Key::EMPTY, Pulse::new(2)).is_empty());
+        assert_eq!(eval_scores(&specs, &mut state, raw, Pulse::new(3)), raw);
+    }
+
+    #[test]
     fn disarm_mask_forces_off_when_peer_in_play() {
         let specs = [
             ScoreSpec::new(A),
@@ -299,5 +381,49 @@ mod tests {
         let both = Key::from_ids([A, B]);
         let in_play = eval_scores(&specs, &mut state, both, Pulse::new(1));
         assert_eq!(in_play, Key::bit(A), "A in-play disarms B even with sticky");
+    }
+
+    /// Raw holds through tick `last`, then falls; is the score in play at `tick`?
+    fn held(spec: ScoreSpec, last: u64, pulses: impl Iterator<Item = u64>, tick: u64) -> bool {
+        let mut state = EntityState::new();
+        let raw = Key::bit(spec.id);
+        let _ = eval_scores(&[spec], &mut state, raw, Pulse::new(last));
+        for t in pulses {
+            let _ = eval_scores(&[spec], &mut state, Key::EMPTY, Pulse::new(t));
+        }
+        eval_scores(&[spec], &mut state, Key::EMPTY, Pulse::new(tick)).has(spec.id)
+    }
+
+    #[test]
+    fn sticky_lasts_whole_own_ticks() {
+        let spec = ScoreSpec::new(A).with_period(10).with_sticky(1);
+        for last in 0..10 {
+            for tick in last + 1..20 {
+                assert!(
+                    held(spec, last, last + 1..tick, tick),
+                    "raw last held at {last}: tick {tick} is within one own tick"
+                );
+            }
+            assert!(
+                !held(spec, last, last + 1..20, 20),
+                "raw last held at {last}"
+            );
+        }
+    }
+
+    #[test]
+    fn sticky_does_not_depend_on_how_often_the_host_pulses() {
+        for (period, sticky) in [(1, 0), (1, 1), (1, 3), (4, 0), (4, 1), (4, 2)] {
+            let spec = ScoreSpec::new(A).with_period(period).with_sticky(sticky);
+            for last in 0..period {
+                for tick in last + 1..period * 5 {
+                    assert_eq!(
+                        held(spec, last, core::iter::empty(), tick),
+                        held(spec, last, last + 1..tick, tick),
+                        "period {period}, sticky {sticky}, raw last held at {last}, tick {tick}"
+                    );
+                }
+            }
+        }
     }
 }
