@@ -2,7 +2,9 @@
 //!
 //! Score *kinds*, extra bits, and play *kinds* are Rust ([`Catalog`]). The
 //! document may change sticky/period, `enabled_by`, which exact chords exist,
-//! and numeric knobs. Unknown names fail at Fold, not at `step`. YAML uses
+//! and numeric knobs. Unknown names fail at Fold, not at `step`, and
+//! so do unknown fields: a misspelled `enabled_by` or `observe_only` is an
+//! error, never an ungated score or a live sleeve. YAML uses
 //! `serde_yaml` 0.9 (MSRV 1.80); TOML is `toml` 0.8.
 //!
 //! rustbrain: [[docs/adr/0018-fold-yaml-once-never-interpret-topology]]
@@ -71,11 +73,13 @@ pub struct Sleeve<P> {
 /// Why Fold refused a document. Never returned from [`crate::step_entity`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum FoldError {
-    /// YAML/TOML did not deserialize.
+    /// YAML/TOML did not deserialize, or has a field Fold does not know.
     Parse(String),
     /// Document named a score/extra/play/knob not in the catalog (new *kind* = rustc).
     UnknownName(String),
     /// Same name registered twice in the catalog, or as both score and extra.
+    /// Also two names registered on one key bit; the text then has both names
+    /// and the bit.
     DuplicateName(String),
     /// Two sleeves interned to the same exact key.
     DuplicateKey,
@@ -157,13 +161,14 @@ impl<P> Catalog<P> {
         }
     }
 
-    /// Register a score *kind*. Duplicate names fail at Fold.
+    /// Register a score *kind*. Duplicate names and duplicate ids fail at Fold.
     pub fn score(mut self, name: &'static str, id: ScoreId) -> Self {
         self.scores.push((name, id));
         self
     }
 
     /// Register a host extra bit (Newton `project()`, a mode, …). `bit >= SCORE_WIDTH`.
+    /// Each extra needs its own bit; two names on one bit fail at Fold.
     pub fn extra(mut self, name: &'static str, bit: u32) -> Self {
         self.extras.push((name, bit));
         self
@@ -285,6 +290,14 @@ impl<P: Clone> Catalog<P> {
 
     fn check_catalog(&self) -> Result<(), FoldError> {
         let mut seen = BTreeMap::new();
+        // Scores and extras have separate ranges, so one map covers both.
+        let mut bits = BTreeMap::new();
+        let mut claim = |name: &'static str, bit: u32| match bits.insert(bit, name) {
+            Some(first) => Err(FoldError::DuplicateName(alloc::format!(
+                "{first} and {name} share bit {bit}"
+            ))),
+            None => Ok(()),
+        };
         for (n, id) in &self.scores {
             if id.bit() >= SCORE_WIDTH {
                 return Err(FoldError::ScoreIdRange((*n).into()));
@@ -292,6 +305,7 @@ impl<P: Clone> Catalog<P> {
             if seen.insert(*n, "score").is_some() {
                 return Err(FoldError::DuplicateName((*n).into()));
             }
+            claim(n, id.bit())?;
         }
         for (n, bit) in &self.extras {
             if *bit < SCORE_WIDTH || *bit >= 128 {
@@ -303,16 +317,17 @@ impl<P: Clone> Catalog<P> {
             if seen.insert(*n, "extra").is_some() {
                 return Err(FoldError::DuplicateName((*n).into()));
             }
+            claim(n, *bit)?;
         }
         let mut plays = BTreeMap::new();
         for (n, _) in &self.plays {
-            if !plays.insert(*n, ()).is_none() {
+            if plays.insert(*n, ()).is_some() {
                 return Err(FoldError::DuplicateName((*n).into()));
             }
         }
         let mut knobs = BTreeMap::new();
         for n in &self.knobs {
-            if !knobs.insert(*n, ()).is_none() {
+            if knobs.insert(*n, ()).is_some() {
                 return Err(FoldError::DuplicateName((*n).into()));
             }
         }
@@ -380,6 +395,7 @@ impl<P> Policy<P> {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawDoc {
     #[serde(default)]
     scores: BTreeMap<String, RawScore>,
@@ -388,6 +404,7 @@ struct RawDoc {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawScore {
     #[serde(default = "default_period")]
     period: u64,
@@ -406,6 +423,7 @@ fn default_period() -> u64 {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawSleeve {
     when_exactly: Vec<String>,
     play: String,
@@ -490,6 +508,35 @@ sleeves:
     }
 
     #[test]
+    fn misspelled_fields_fail_instead_of_being_ignored() {
+        // Each typo used to fold cleanly and drop a safety setting: the parent
+        // gate, the observe-only flag, or the whole score table.
+        for (src, typo) in [
+            (
+                "[scores.OnTarget]\nenable_by = [\"HighConf\"]\n",
+                "enable_by",
+            ),
+            (
+                "[[sleeves]]\nwhen_exactly = [\"Engage\"]\nplay = \"Fire\"\nobserve_olny = true\n",
+                "observe_olny",
+            ),
+            ("[score.HighConf]\nsticky = 4\n", "score"),
+        ] {
+            match cat().fold_toml(src) {
+                Err(FoldError::Parse(msg)) => {
+                    assert!(
+                        msg.contains(&alloc::format!("unknown field `{typo}`")),
+                        "{msg}"
+                    )
+                }
+                other => panic!("{typo}: expected a parse error, got {other:?}"),
+            }
+        }
+        let yaml = "scores:\n  OnTarget:\n    enable_by: [HighConf]\n";
+        assert!(matches!(cat().fold_yaml(yaml), Err(FoldError::Parse(_))));
+    }
+
+    #[test]
     fn unknown_score_kind_is_a_fold_error() {
         let err = cat()
             .fold_toml(
@@ -518,6 +565,34 @@ play = "Fire"
             )
             .unwrap_err();
         assert_eq!(err, FoldError::DuplicateKey);
+    }
+
+    #[test]
+    fn duplicate_catalog_names_fail_for_every_kind() {
+        for (dup, name) in [
+            (cat().score("Engage", ScoreId::new(9)), "Engage"),
+            (cat().play("Fire", Play::Fire), "Fire"),
+            (cat().knob("power"), "power"),
+        ] {
+            let err = dup.fold_toml(TOML).unwrap_err();
+            assert_eq!(err, FoldError::DuplicateName(name.into()));
+        }
+    }
+
+    #[test]
+    fn two_catalog_names_on_one_bit_are_refused() {
+        // Two extras on bit 64 used to fold: a sleeve authored for "Retreat"
+        // then also matched "Engage", because both are the same key bit.
+        for (dup, bit) in [
+            (cat().extra("Retreat", SCORE_WIDTH), "bit 64"),
+            (cat().score("Retreat", ScoreId::new(1)), "bit 1"),
+        ] {
+            let err = dup.fold_toml(TOML).unwrap_err();
+            let FoldError::DuplicateName(msg) = &err else {
+                panic!("expected DuplicateName, got {err:?}");
+            };
+            assert!(msg.contains("Retreat") && msg.contains(bit), "{msg}");
+        }
     }
 
     #[test]
