@@ -187,10 +187,16 @@ impl<P> Catalog<P> {
     }
 
     /// Interned id for a catalog knob name.
+    ///
+    /// Returns [`None`] if `name` is not registered or sits past [`KNOB_SLOTS`]
+    /// (which Fold also refuses with [`FoldError::TooManyKnobs`]). Every
+    /// returned [`KnobId`] is guaranteed to satisfy `id.index() < KNOB_SLOTS`,
+    /// so [`Knobs::get`] cannot panic.
     pub fn knob_id(&self, name: &str) -> Option<KnobId> {
         self.knobs
             .iter()
             .position(|n| *n == name)
+            .filter(|&i| i < KNOB_SLOTS)
             .map(|i| KnobId(i as u8))
     }
 }
@@ -637,5 +643,26 @@ enabled_by = ["Engage"]
             )
             .unwrap_err();
         assert!(matches!(err, FoldError::EnablementNotScore(_)));
+    }
+
+    #[test]
+    fn knob_id_rejects_slots_past_knob_slots() {
+        let mut c: Catalog<()> = Catalog::new();
+        for name in ["k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7", "k8"] {
+            c = c.knob(name);
+        }
+        let k0 = c.knob_id("k0").expect("slot 0");
+        let k7 = c.knob_id("k7").expect("last slot");
+        assert_eq!(k0.index(), 0);
+        assert_eq!(k7.index(), KNOB_SLOTS - 1);
+        assert_eq!(Knobs::empty().get(k0), None);
+        assert_eq!(Knobs::empty().get(k7), None);
+        assert_eq!(c.knob_id("k8"), None);
+        // Past 256 knobs must not wrap u8 and alias slot 0.
+        for _ in 0..250 {
+            c = c.knob("filler");
+        }
+        c = c.knob("wrapped");
+        assert_eq!(c.knob_id("wrapped"), None);
     }
 }
