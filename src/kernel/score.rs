@@ -34,6 +34,10 @@ pub struct ScoreSpec {
     /// Past the cap the score is off and sticky is dropped. If raw is still true it
     /// stays off: the cap re-arms when raw falls, or when enablement or a disarm
     /// forces the score off.
+    ///
+    /// Every value is a real cap, including `u16::MAX` (65535 own ticks). The
+    /// in-play age is counted past `u16::MAX` internally, so a score capped at
+    /// `u16::MAX` expires on its 65536th in-play own tick.
     pub max_age: u16,
     /// Parent bits that must already be in-play. [`Key::EMPTY`] = always enabled.
     pub enable_mask: Key,
@@ -141,6 +145,10 @@ pub struct EntityState {
     /// held own tick runs to its end.
     sticky_left: [u16; SCORE_WIDTH as usize],
     live_ticks: [u16; SCORE_WIDTH as usize],
+    /// Scores whose in-play age went past `u16::MAX` and so no longer fits in
+    /// `live_ticks`. Only `max_age == u16::MAX` needs it: every smaller cap is
+    /// already passed once `live_ticks` saturates.
+    age_past_u16: Key,
     last_period: [u64; SCORE_WIDTH as usize],
 }
 
@@ -159,6 +167,7 @@ impl EntityState {
             had_hit: false,
             sticky_left: [0; SCORE_WIDTH as usize],
             live_ticks: [0; SCORE_WIDTH as usize],
+            age_past_u16: Key::EMPTY,
             last_period: [0; SCORE_WIDTH as usize],
         }
     }
@@ -235,49 +244,64 @@ pub fn eval_scores(specs: &[ScoreSpec], state: &mut EntityState, raw: Key, pulse
         if !enabled {
             state.sticky_left[i] = 0;
             state.live_ticks[i] = 0;
+            state.age_past_u16 = state.age_past_u16.difference(Key::bit(spec.id));
             continue;
         }
 
         if !spec.disarm_mask.is_empty() && in_play.intersects(spec.disarm_mask) {
             state.sticky_left[i] = 0;
             state.live_ticks[i] = 0;
+            state.age_past_u16 = state.age_past_u16.difference(Key::bit(spec.id));
             continue;
         }
 
-        let bump = |live: u16| -> u16 {
+        // `live_ticks` saturates at `u16::MAX`, so an age past it is kept in
+        // `age_past_u16`. The flag is sticky until the age resets to 0.
+        let mut bumped_past_u16 = false;
+        let bump = |live: u16, past: &mut bool| -> u16 {
             if live == 0 {
                 1
             } else if delta > 0 {
-                live.saturating_add(core::cmp::min(delta, u64::from(u16::MAX)) as u16)
+                let step = core::cmp::min(delta, u64::from(u16::MAX)) as u16;
+                *past = u32::from(live) + u32::from(step) > u32::from(u16::MAX);
+                live.saturating_add(step)
             } else {
                 live
             }
         };
+        let clear_age = |state: &mut EntityState| {
+            state.live_ticks[i] = 0;
+            state.age_past_u16 = state.age_past_u16.difference(Key::bit(spec.id));
+        };
 
         let mut on = false;
         if raw.has(spec.id) {
-            state.live_ticks[i] = bump(state.live_ticks[i]);
+            state.live_ticks[i] = bump(state.live_ticks[i], &mut bumped_past_u16);
             state.sticky_left[i] = match spec.sticky {
                 0 => 0,
                 n => n.saturating_add(1),
             };
             on = true;
         } else if u64::from(state.sticky_left[i]) > delta {
-            state.live_ticks[i] = bump(state.live_ticks[i]);
+            state.live_ticks[i] = bump(state.live_ticks[i], &mut bumped_past_u16);
             state.sticky_left[i] -= delta as u16; // delta < sticky_left, so it fits
             on = true;
         } else {
             state.sticky_left[i] = 0;
-            state.live_ticks[i] = 0;
+            clear_age(state);
+        }
+        if bumped_past_u16 {
+            state.age_past_u16.set(spec.id);
         }
 
         if on {
-            if spec.max_age > 0 && state.live_ticks[i] > spec.max_age {
+            let past_u16_cap = spec.max_age == u16::MAX && state.age_past_u16.has(spec.id);
+            if spec.max_age > 0 && (state.live_ticks[i] > spec.max_age || past_u16_cap) {
                 state.sticky_left[i] = 0;
                 // While raw holds, keep the expired age: a reset would read as a
                 // fresh rise next pulse and put the score straight back in play.
                 if !raw.has(spec.id) {
-                    state.live_ticks[i] = 0;
+                    clear_age(state);
                 }
             } else {
                 in_play.set(spec.id);
@@ -326,6 +350,96 @@ mod tests {
         assert!(
             eval_scores(&specs, &mut state, raw, Pulse::new(2)).is_empty(),
             "live_ticks 3 > max_age 2"
+        );
+    }
+
+    #[test]
+    fn max_age_u16_max_expires_after_u16_max_own_ticks() {
+        let specs = [ScoreSpec::new(A).with_max_age(u16::MAX)];
+        let mut state = EntityState::new();
+        let raw = Key::bit(A);
+        // Own ticks 1..=65535 are pulses 0..=65534: all within the cap.
+        for tick in 0..u64::from(u16::MAX) {
+            assert_eq!(
+                eval_scores(&specs, &mut state, raw, Pulse::new(tick)),
+                raw,
+                "tick {tick} is within the cap"
+            );
+        }
+        // Own tick 65536 is past the cap.
+        assert!(
+            eval_scores(&specs, &mut state, raw, Pulse::new(u64::from(u16::MAX))).is_empty(),
+            "live age 65536 > max_age 65535"
+        );
+        for tick in 65536..65600 {
+            assert!(
+                eval_scores(&specs, &mut state, raw, Pulse::new(tick)).is_empty(),
+                "tick {tick}: raw never fell"
+            );
+        }
+        // Raw falls: the cap re-arms.
+        assert!(eval_scores(&specs, &mut state, Key::EMPTY, Pulse::new(65600)).is_empty());
+        assert_eq!(eval_scores(&specs, &mut state, raw, Pulse::new(65601)), raw);
+    }
+
+    #[test]
+    fn max_age_u16_max_stays_expired_between_own_ticks_and_rearms() {
+        // period 4: four pulses per own tick, so most pulses have delta 0.
+        let specs = [ScoreSpec::new(A).with_period(4).with_max_age(u16::MAX)];
+        let mut state = EntityState::new();
+        let raw = Key::bit(A);
+        let last_in_cap = 4 * (u64::from(u16::MAX) - 1) + 3; // own tick 65535
+        for tick in 0..=last_in_cap {
+            assert_eq!(
+                eval_scores(&specs, &mut state, raw, Pulse::new(tick)),
+                raw,
+                "tick {tick} is within the cap"
+            );
+        }
+        // Own tick 65536 and the pulses inside it: past the cap, raw still true.
+        for tick in last_in_cap + 1..last_in_cap + 40 {
+            assert!(
+                eval_scores(&specs, &mut state, raw, Pulse::new(tick)).is_empty(),
+                "tick {tick}: raw never fell"
+            );
+        }
+        // Enablement drop re-arms, as for any other cap.
+        let gated = [
+            ScoreSpec::new(A),
+            ScoreSpec::new(B)
+                .enabled_by(A)
+                .with_period(4)
+                .with_max_age(u16::MAX),
+        ];
+        let mut state = EntityState::new();
+        let both = Key::from_ids([A, B]);
+        for tick in 0..=last_in_cap + 40 {
+            let _ = eval_scores(&gated, &mut state, both, Pulse::new(tick));
+        }
+        assert!(!eval_scores(&gated, &mut state, both, Pulse::new(last_in_cap + 41)).has(B));
+        let t = last_in_cap + 42;
+        assert!(eval_scores(&gated, &mut state, Key::bit(B), Pulse::new(t)).is_empty());
+        assert!(eval_scores(&gated, &mut state, both, Pulse::new(t + 1)).has(B));
+    }
+
+    #[test]
+    fn max_age_u16_max_expires_on_a_long_gap_and_u16_max_minus_one_is_unchanged() {
+        let raw = Key::bit(A);
+        // One pulse jumps far past the cap.
+        let specs = [ScoreSpec::new(A).with_max_age(u16::MAX)];
+        let mut state = EntityState::new();
+        assert_eq!(eval_scores(&specs, &mut state, raw, Pulse::new(0)), raw);
+        assert!(eval_scores(&specs, &mut state, raw, Pulse::new(1_000_000)).is_empty());
+        assert!(eval_scores(&specs, &mut state, raw, Pulse::new(1_000_001)).is_empty());
+
+        // max_age 65534: on through own tick 65534, off from own tick 65535.
+        let specs = [ScoreSpec::new(A).with_max_age(u16::MAX - 1)];
+        let mut state = EntityState::new();
+        for tick in 0..u64::from(u16::MAX) - 1 {
+            assert_eq!(eval_scores(&specs, &mut state, raw, Pulse::new(tick)), raw);
+        }
+        assert!(
+            eval_scores(&specs, &mut state, raw, Pulse::new(u64::from(u16::MAX) - 1)).is_empty()
         );
     }
 
