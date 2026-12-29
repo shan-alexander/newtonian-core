@@ -13,4 +13,4 @@ pub use crate::{
 pub use crate::{MemoryStore, PulseOutcome};
 
 #[cfg(feature = "fold")]
-pub use crate::{Catalog, FoldError, KnobId, Knobs, Policy, Sleeve, KNOB_SLOTS};
+pub use crate::{Catalog, FoldError, KnobId, Knobs, Policy, PolicyMap, Sleeve, KNOB_SLOTS};

@@ -4,7 +4,9 @@
 //! document may change sticky/period, `enabled_by`, which exact chords exist,
 //! and numeric knobs. Unknown names fail at Fold, not at `step`, and
 //! so do unknown fields: a misspelled `enabled_by` or `observe_only` is an
-//! error, never an ungated score or a live sleeve. YAML uses
+//! error, never an ungated score or a live sleeve. A YAML `scores` or `knobs`
+//! map that repeats a key is refused with [`FoldError::DuplicateMapKey`]
+//! instead of keeping only the last value. YAML uses
 //! `serde_yaml` 0.9 (MSRV 1.80); TOML is `toml` 0.8.
 //!
 //! rustbrain: [[docs/adr/0018-fold-yaml-once-never-interpret-topology]]
@@ -98,6 +100,54 @@ pub enum FoldError {
     ScoreIdRange(String),
     /// More knobs than [`KNOB_SLOTS`].
     TooManyKnobs,
+    /// A YAML map repeats a key. Parsing stops at the repeated key, before
+    /// reading its value; even identical values are refused.
+    ///
+    /// ```
+    /// use newtonian_core::fold::{Catalog, FoldError, PolicyMap};
+    ///
+    /// let catalog = Catalog::<()>::new().play("Scan", ()).knob("power");
+    /// let yaml = "sleeves:\n  - when_exactly: []\n    play: Scan\n    knobs: {power: 1, power: 2}\n";
+    /// assert_eq!(
+    ///     catalog.fold_yaml(yaml).unwrap_err(),
+    ///     FoldError::DuplicateMapKey {
+    ///         map: PolicyMap::Knobs { sleeve: 0 },
+    ///         key: "power".into(),
+    ///     }
+    /// );
+    /// ```
+    DuplicateMapKey {
+        /// The map that contains the repeated key.
+        map: PolicyMap,
+        /// The repeated key, after YAML quoting and escapes are decoded.
+        key: String,
+    },
+}
+
+/// The map in a policy document where a key was repeated.
+///
+/// See [`FoldError::DuplicateMapKey`].
+///
+/// ```
+/// use newtonian_core::fold::{Catalog, FoldError, PolicyMap};
+///
+/// let err = Catalog::<()>::new()
+///     .fold_yaml("scores: {Ready: {}, Ready: {sticky: 1}}")
+///     .unwrap_err();
+/// assert!(matches!(
+///     err,
+///     FoldError::DuplicateMapKey { map: PolicyMap::Scores, .. }
+/// ));
+/// ```
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PolicyMap {
+    /// The top-level `scores` map.
+    Scores,
+    /// The `knobs` map of one sleeve.
+    Knobs {
+        /// Zero-based position of the sleeve in the document's `sleeves` list.
+        sleeve: usize,
+    },
 }
 
 impl fmt::Display for FoldError {
@@ -128,6 +178,14 @@ impl fmt::Display for FoldError {
             }
             FoldError::ScoreIdRange(n) => write!(f, "fold: score {n:?} id must be < {SCORE_WIDTH}"),
             FoldError::TooManyKnobs => write!(f, "fold: more than {KNOB_SLOTS} knobs"),
+            FoldError::DuplicateMapKey { map, key } => {
+                write!(f, "fold: ")?;
+                match map {
+                    PolicyMap::Scores => write!(f, "scores")?,
+                    PolicyMap::Knobs { sleeve } => write!(f, "sleeves[{sleeve}].knobs")?,
+                }
+                write!(f, " repeats key {key:?}")
+            }
         }
     }
 }
@@ -210,9 +268,26 @@ impl<P: Clone> Catalog<P> {
     }
 
     /// Compile YAML once. The string is dropped; `step` never sees it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FoldError::DuplicateMapKey`] as soon as `scores`, or the
+    /// `knobs` of any sleeve, repeats a key. Quoted and unquoted spellings of
+    /// the same key are the same key. Other deserialization failures return
+    /// [`FoldError::Parse`]; the folded policy may also fail the catalog checks.
+    ///
+    /// ```
+    /// use newtonian_core::{Catalog, FoldError};
+    ///
+    /// let catalog = Catalog::<()>::new();
+    /// assert!(catalog.fold_yaml("scores: {}").is_ok());
+    /// assert!(matches!(
+    ///     catalog.fold_yaml("scores: {Ready: {}, 'Ready': {}}"),
+    ///     Err(FoldError::DuplicateMapKey { .. })
+    /// ));
+    /// ```
     pub fn fold_yaml(&self, src: &str) -> Result<Policy<P>, FoldError> {
-        let doc: RawDoc =
-            serde_yaml::from_str(src).map_err(|e| FoldError::Parse(alloc::format!("{e}")))?;
+        let doc = parse_yaml(src)?;
         self.fold_raw(doc)
     }
 
@@ -403,9 +478,9 @@ impl<P> Policy<P> {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawDoc {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_scores")]
     scores: BTreeMap<String, RawScore>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_sleeves")]
     sleeves: Vec<RawSleeve>,
 }
 
@@ -433,10 +508,169 @@ fn default_period() -> u64 {
 struct RawSleeve {
     when_exactly: Vec<String>,
     play: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_knobs")]
     knobs: BTreeMap<String, f64>,
     #[serde(default)]
     observe_only: bool,
+}
+
+// Serde errors carry only text. Keep the structured duplicate error beside the
+// parser for the duration of one YAML fold, without parsing a message back.
+std::thread_local! {
+    static YAML_MAP_CHECK: core::cell::RefCell<Option<YamlMapCheck>> =
+        const { core::cell::RefCell::new(None) };
+}
+
+#[derive(Default)]
+struct YamlMapCheck {
+    duplicate: Option<FoldError>,
+}
+
+struct YamlCheckGuard {
+    previous: Option<YamlMapCheck>,
+}
+
+impl Drop for YamlCheckGuard {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        YAML_MAP_CHECK.with(|state| *state.borrow_mut() = previous);
+    }
+}
+
+fn parse_yaml(src: &str) -> Result<RawDoc, FoldError> {
+    let previous = YAML_MAP_CHECK.with(|state| state.replace(Some(YamlMapCheck::default())));
+    let _guard = YamlCheckGuard { previous };
+    let result = serde_yaml::from_str::<RawDoc>(src);
+    let duplicate = YAML_MAP_CHECK.with(|state| {
+        state
+            .borrow_mut()
+            .as_mut()
+            .and_then(|check| check.duplicate.take())
+    });
+    match duplicate {
+        Some(error) => Err(error),
+        None => result.map_err(|e| FoldError::Parse(alloc::format!("{e}"))),
+    }
+}
+
+fn deserialize_scores<'de, D>(d: D) -> Result<BTreeMap<String, RawScore>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_map(d, PolicyMap::Scores)
+}
+
+fn deserialize_knobs<'de, D>(d: D) -> Result<BTreeMap<String, f64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    // The enclosing sleeve list fills in the index.
+    deserialize_map(d, PolicyMap::Knobs { sleeve: 0 })
+}
+
+fn deserialize_map<'de, D, V>(d: D, location: PolicyMap) -> Result<BTreeMap<String, V>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    V: Deserialize<'de>,
+{
+    struct MapVisitor<V> {
+        location: PolicyMap,
+        value: core::marker::PhantomData<V>,
+    }
+
+    impl<'de, V: Deserialize<'de>> serde::de::Visitor<'de> for MapVisitor<V> {
+        type Value = BTreeMap<String, V>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a map")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut access: A,
+        ) -> Result<Self::Value, A::Error> {
+            let strict = YAML_MAP_CHECK.with(|state| state.borrow().is_some());
+            let mut values = BTreeMap::new();
+            while let Some(key) = access.next_key::<String>()? {
+                match values.entry(key) {
+                    alloc::collections::btree_map::Entry::Vacant(entry) => {
+                        entry.insert(access.next_value()?);
+                    }
+                    alloc::collections::btree_map::Entry::Occupied(mut entry) => {
+                        if strict {
+                            let key = entry.key().clone();
+                            let message = alloc::format!("duplicate key {key:?}");
+                            YAML_MAP_CHECK.with(|state| {
+                                if let Some(check) = state.borrow_mut().as_mut() {
+                                    check.duplicate = Some(FoldError::DuplicateMapKey {
+                                        map: self.location,
+                                        key,
+                                    });
+                                }
+                            });
+                            return Err(serde::de::Error::custom(message));
+                        }
+                        entry.insert(access.next_value()?);
+                    }
+                }
+            }
+            Ok(values)
+        }
+    }
+
+    d.deserialize_map(MapVisitor {
+        location,
+        value: core::marker::PhantomData,
+    })
+}
+
+fn deserialize_sleeves<'de, D>(d: D) -> Result<Vec<RawSleeve>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct SleevesVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for SleevesVisitor {
+        type Value = Vec<RawSleeve>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a sequence")
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut access: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut sleeves = Vec::with_capacity(
+                access
+                    .size_hint()
+                    .unwrap_or(0)
+                    .min(4096 / core::mem::size_of::<RawSleeve>()),
+            );
+            loop {
+                match access.next_element::<RawSleeve>() {
+                    Ok(Some(sleeve)) => sleeves.push(sleeve),
+                    Ok(None) => return Ok(sleeves),
+                    Err(error) => {
+                        YAML_MAP_CHECK.with(|state| {
+                            if let Some(check) = state.borrow_mut().as_mut() {
+                                if let Some(FoldError::DuplicateMapKey {
+                                    map: PolicyMap::Knobs { sleeve },
+                                    ..
+                                }) = check.duplicate.as_mut()
+                                {
+                                    *sleeve = sleeves.len();
+                                }
+                            }
+                        });
+                        return Err(error);
+                    }
+                }
+            }
+        }
+    }
+
+    d.deserialize_seq(SleevesVisitor)
 }
 
 #[cfg(test)]
@@ -664,5 +898,90 @@ enabled_by = ["Engage"]
         }
         c = c.knob("wrapped");
         assert_eq!(c.knob_id("wrapped"), None);
+    }
+    #[test]
+    fn duplicate_yaml_scores_fail_instead_of_ungating() {
+        // The second entry used to replace the first and drop its parent gate.
+        for src in [
+            "scores:\n  OnTarget:\n    enabled_by: [HighConf]\n  OnTarget:\n    sticky: 1\n",
+            "scores: {OnTarget: {enabled_by: [HighConf]}, OnTarget: {enabled_by: [HighConf]}}",
+            "scores: {OnTarget: {}, \"OnTarget\": {}}",
+            "scores: {OnTarget: &s {sticky: 1}, OnTarget: *s}",
+            // The repeated value is never read.
+            "scores:\n  OnTarget: {}\n  OnTarget: [not, a, score]\n",
+        ] {
+            let err = cat().fold_yaml(src).unwrap_err();
+            assert_eq!(
+                err,
+                FoldError::DuplicateMapKey {
+                    map: PolicyMap::Scores,
+                    key: "OnTarget".into(),
+                },
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_yaml_knobs_fail_in_any_sleeve() {
+        for (src, sleeve) in [
+            (
+                "sleeves:\n  - when_exactly: [HighConf]\n    play: Fire\n    knobs:\n      power: 0.1\n      power: 0.9\n",
+                0,
+            ),
+            (
+                "sleeves:\n  - when_exactly: [HighConf]\n    play: Fire\n  - when_exactly: [OnTarget]\n    play: Scan\n    knobs: {power: 0.1, power: 0.1}\n",
+                1,
+            ),
+        ] {
+            let err = cat().fold_yaml(src).unwrap_err();
+            assert_eq!(
+                err,
+                FoldError::DuplicateMapKey {
+                    map: PolicyMap::Knobs { sleeve },
+                    key: "power".into(),
+                },
+                "{src}"
+            );
+            assert_eq!(
+                alloc::format!("{err}"),
+                alloc::format!("fold: sleeves[{sleeve}].knobs repeats key \"power\"")
+            );
+        }
+    }
+
+    #[test]
+    fn yaml_duplicate_error_does_not_affect_later_folds() {
+        let c = cat().knob("HighConf");
+        let yaml = "scores:\n  HighConf: {}\n  OnTarget: {}\nsleeves:\n  - when_exactly: [HighConf]\n    play: Fire\n    knobs: {HighConf: 1, power: 2}\n  - when_exactly: [OnTarget]\n    play: Scan\n    knobs: {HighConf: 3, power: 4}\n";
+        let expected = c.fold_yaml(yaml).unwrap();
+
+        let err = c
+            .fold_yaml("scores: {HighConf: {}, HighConf: {}}")
+            .unwrap_err();
+        assert_eq!(
+            alloc::format!("{err}"),
+            "fold: scores repeats key \"HighConf\""
+        );
+        assert_eq!(c.fold_yaml(yaml).unwrap(), expected);
+        assert_eq!(c.fold_toml(TOML).unwrap(), c.fold_yaml(YAML).unwrap());
+
+        for src in [
+            "scores: [",
+            "scores: []",
+            "sleeves: {}",
+            "scores: { [HighConf]: {} }",
+            "sleeves:\n  - {when_exactly: [], play: Fire, knobs: null}\n",
+            "scores: 3",
+        ] {
+            assert!(
+                matches!(c.fold_yaml(src), Err(FoldError::Parse(_))),
+                "{src}"
+            );
+        }
+        assert!(matches!(
+            c.fold_toml("[scores.HighConf]\n[scores.HighConf]\n"),
+            Err(FoldError::Parse(_))
+        ));
     }
 }

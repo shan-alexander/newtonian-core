@@ -80,7 +80,7 @@ pub use exec::PortExecutive;
 #[cfg(feature = "alloc")]
 pub use exec::PulseOutcome;
 #[cfg(feature = "fold")]
-pub use fold::{Catalog, FoldError, KnobId, Knobs, Policy, Sleeve, KNOB_SLOTS};
+pub use fold::{Catalog, FoldError, KnobId, Knobs, Policy, PolicyMap, Sleeve, KNOB_SLOTS};
 pub use gateway::{Admission, Gateway, OpenGateway};
 pub use intention::{IntentionMachine, Step};
 pub use kernel::{
