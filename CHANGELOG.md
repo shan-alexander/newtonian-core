@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fold refuses a catalog with two names on one key bit, with `FoldError::DuplicateName` giving both names and the bit. Two extras on one bit used to fold, so a sleeve authored for one also matched the other. Two scores on one id used to fail as `EnablementOrder`, which blamed the document.
 - A score past `max_age` stays off until its raw classifier falls. The age used to reset at the cap, so with raw still true the score was off for one pulse and then back in play for another full `max_age`.
 - `sticky` holds a score for whole own ticks after its raw classifier was last true, however often the host pulses. With `period` above 1, the last held own tick used to end after one pulse: `period: 12, sticky: 1` could hold for one pulse instead of twelve. After a gap longer than the hold, the score used to be in play for one more pulse.
+- A score with `sticky` = `u16::MAX` (65535) now holds for the full 65535 own ticks after its raw classifier falls. `sticky_left` stores `sticky + 1` in a `u16`, so `u16::MAX` saturated at 65535 and dropped one own tick early (after 65534 ticks). The single `u16::MAX + 1` state is now tracked in a 64-bit mask inside `EntityState`; every other `sticky` value behaves as before.
 
 ## [0.2.0] — 2026-08-30
 

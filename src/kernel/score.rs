@@ -144,6 +144,10 @@ pub struct EntityState {
     /// `0` = no hold. Otherwise own ticks of hold left, plus one, so that the last
     /// held own tick runs to its end.
     sticky_left: [u16; SCORE_WIDTH as usize],
+    /// Scores whose remaining hold is `u16::MAX + 1` (65536), which does not fit
+    /// in `sticky_left`. Only `sticky == u16::MAX` sets a bit here; any positive
+    /// own-tick step brings the remaining hold back into `u16`.
+    sticky_at_max: u64,
     live_ticks: [u16; SCORE_WIDTH as usize],
     /// Scores whose in-play age went past `u16::MAX` and so no longer fits in
     /// `live_ticks`. Only `max_age == u16::MAX` needs it: every smaller cap is
@@ -166,6 +170,7 @@ impl EntityState {
             last_key: Key::EMPTY,
             had_hit: false,
             sticky_left: [0; SCORE_WIDTH as usize],
+            sticky_at_max: 0,
             live_ticks: [0; SCORE_WIDTH as usize],
             age_past_u16: Key::EMPTY,
             last_period: [0; SCORE_WIDTH as usize],
@@ -240,9 +245,11 @@ pub fn eval_scores(specs: &[ScoreSpec], state: &mut EntityState, raw: Key, pulse
         let delta = own.saturating_sub(state.last_period[i]);
         state.last_period[i] = own;
 
+        let sticky_bit = 1u64 << i;
         let enabled = spec.enable_mask.is_empty() || in_play.contains(spec.enable_mask);
         if !enabled {
             state.sticky_left[i] = 0;
+            state.sticky_at_max &= !sticky_bit;
             state.live_ticks[i] = 0;
             state.age_past_u16 = state.age_past_u16.difference(Key::bit(spec.id));
             continue;
@@ -250,6 +257,7 @@ pub fn eval_scores(specs: &[ScoreSpec], state: &mut EntityState, raw: Key, pulse
 
         if !spec.disarm_mask.is_empty() && in_play.intersects(spec.disarm_mask) {
             state.sticky_left[i] = 0;
+            state.sticky_at_max &= !sticky_bit;
             state.live_ticks[i] = 0;
             state.age_past_u16 = state.age_past_u16.difference(Key::bit(spec.id));
             continue;
@@ -274,20 +282,44 @@ pub fn eval_scores(specs: &[ScoreSpec], state: &mut EntityState, raw: Key, pulse
             state.age_past_u16 = state.age_past_u16.difference(Key::bit(spec.id));
         };
 
+        let sticky_remaining = if (state.sticky_at_max & sticky_bit) != 0 {
+            u64::from(u16::MAX) + 1
+        } else {
+            u64::from(state.sticky_left[i])
+        };
+
         let mut on = false;
         if raw.has(spec.id) {
             state.live_ticks[i] = bump(state.live_ticks[i], &mut bumped_past_u16);
-            state.sticky_left[i] = match spec.sticky {
-                0 => 0,
-                n => n.saturating_add(1),
-            };
+            match spec.sticky {
+                0 => {
+                    state.sticky_left[i] = 0;
+                    state.sticky_at_max &= !sticky_bit;
+                }
+                u16::MAX => {
+                    state.sticky_left[i] = u16::MAX;
+                    state.sticky_at_max |= sticky_bit;
+                }
+                n => {
+                    state.sticky_left[i] = n + 1;
+                    state.sticky_at_max &= !sticky_bit;
+                }
+            }
             on = true;
-        } else if u64::from(state.sticky_left[i]) > delta {
+        } else if sticky_remaining > delta {
             state.live_ticks[i] = bump(state.live_ticks[i], &mut bumped_past_u16);
-            state.sticky_left[i] -= delta as u16; // delta < sticky_left, so it fits
+            let next = sticky_remaining - delta;
+            if next > u64::from(u16::MAX) {
+                state.sticky_left[i] = u16::MAX;
+                state.sticky_at_max |= sticky_bit;
+            } else {
+                state.sticky_left[i] = next as u16;
+                state.sticky_at_max &= !sticky_bit;
+            }
             on = true;
         } else {
             state.sticky_left[i] = 0;
+            state.sticky_at_max &= !sticky_bit;
             clear_age(state);
         }
         if bumped_past_u16 {
@@ -298,6 +330,7 @@ pub fn eval_scores(specs: &[ScoreSpec], state: &mut EntityState, raw: Key, pulse
             let past_u16_cap = spec.max_age == u16::MAX && state.age_past_u16.has(spec.id);
             if spec.max_age > 0 && (state.live_ticks[i] > spec.max_age || past_u16_cap) {
                 state.sticky_left[i] = 0;
+                state.sticky_at_max &= !sticky_bit;
                 // While raw holds, keep the expired age: a reset would read as a
                 // fresh rise next pulse and put the score straight back in play.
                 if !raw.has(spec.id) {
@@ -539,5 +572,45 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn sticky_u16_max_holds_for_full_65535_own_ticks() {
+        let spec = ScoreSpec::new(A).with_sticky(u16::MAX);
+        let max = u64::from(u16::MAX);
+
+        // Single jump: still held at own tick 65535, off at 65536.
+        assert!(held(spec, 0, core::iter::empty(), max));
+        assert!(!held(spec, 0, core::iter::empty(), max + 1));
+
+        // Same-tick pulse (delta == 0) keeps the full 65535-tick hold intact.
+        assert!(held(spec, 0, core::iter::once(0), max));
+        assert!(!held(spec, 0, core::iter::once(0), max + 1));
+
+        // Two-step jump (delta == 1, then delta == 65534) matches single jump.
+        assert!(held(spec, 0, core::iter::once(1), max));
+        assert!(!held(spec, 0, core::iter::once(1), max + 1));
+    }
+
+    #[test]
+    fn sticky_u16_max_clears_on_disarm_and_disable() {
+        let parent = ScoreId::new(0);
+        let child = ScoreId::new(1);
+        let specs = [
+            ScoreSpec::new(parent),
+            ScoreSpec::new(child)
+                .enabled_by(parent)
+                .with_sticky(u16::MAX),
+        ];
+        let mut state = EntityState::new();
+        let both = Key::from_ids([parent, child]);
+        assert_eq!(eval_scores(&specs, &mut state, both, Pulse::new(0)), both);
+        // Dropping parent forces child off and clears its max sticky hold.
+        assert!(eval_scores(&specs, &mut state, Key::EMPTY, Pulse::new(1)).is_empty());
+        // Re-enabling parent without child raw must not resurrect child's sticky.
+        assert_eq!(
+            eval_scores(&specs, &mut state, Key::bit(parent), Pulse::new(2)),
+            Key::bit(parent)
+        );
     }
 }
