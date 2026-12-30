@@ -39,6 +39,24 @@ impl KnobId {
 }
 
 /// Copy numeric knobs. No strings.
+///
+/// Every knob compiled by Fold from YAML or TOML is finite. Finite values,
+/// including zero, negative values and the smallest and largest `f64` values,
+/// are stored unchanged. A knob the document does not set remains absent.
+///
+/// ```
+/// use newtonian_core::{Catalog, FoldError};
+///
+/// let catalog = Catalog::<()>::new().play("Scan", ()).knob("power");
+/// let yaml = "sleeves: [{when_exactly: [], play: Scan, knobs: {power: -0.5}}]";
+/// let policy = catalog.fold_yaml(yaml).unwrap();
+/// let power = catalog.knob_id("power").unwrap();
+/// let key = newtonian_core::Key::EMPTY;
+/// assert_eq!(policy.table().lookup(key).unwrap().knobs.get(power), Some(-0.5));
+///
+/// let yaml = "sleeves: [{when_exactly: [], play: Scan, knobs: {power: .nan}}]";
+/// assert!(matches!(catalog.fold_yaml(yaml), Err(FoldError::Parse(_))));
+/// ```
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Knobs {
     values: [Option<f64>; KNOB_SLOTS],
@@ -73,7 +91,10 @@ pub struct Sleeve<P> {
 /// Why Fold refused a document. Never returned from [`crate::step_entity`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum FoldError {
-    /// YAML/TOML did not deserialize, or has a field Fold does not know.
+    /// YAML/TOML did not deserialize, has a field Fold does not know, or sets
+    /// a knob to a non-finite value (NaN or positive or negative infinity).
+    /// For a non-finite knob, the message names the sleeve (by its zero-based
+    /// position in the document), the knob, and the invalid value.
     Parse(String),
     /// Document named a score/extra/play/knob not in the catalog (new *kind* = rustc).
     UnknownName(String),
@@ -203,6 +224,25 @@ impl<P> Catalog<P> {
 
 impl<P: Clone> Catalog<P> {
     /// Compile TOML once. The string is dropped; `step` never sees it.
+    ///
+    /// Every knob must be finite, as in [`Catalog::fold_yaml`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FoldError::Parse`] if the document does not deserialize, has
+    /// an unknown field, or sets a knob to NaN or positive or negative
+    /// infinity. The folded policy may also fail the catalog checks.
+    ///
+    /// ```
+    /// use newtonian_core::{Catalog, FoldError};
+    ///
+    /// let catalog = Catalog::<()>::new().play("Scan", ()).knob("power");
+    /// let doc = "[[sleeves]]\nwhen_exactly = []\nplay = \"Scan\"\nknobs = { power = 0.8 }\n";
+    /// assert!(catalog.fold_toml(doc).is_ok());
+    ///
+    /// let infinite = doc.replace("0.8", "inf");
+    /// assert!(matches!(catalog.fold_toml(&infinite), Err(FoldError::Parse(_))));
+    /// ```
     pub fn fold_toml(&self, src: &str) -> Result<Policy<P>, FoldError> {
         let doc: RawDoc =
             toml::from_str(src).map_err(|e| FoldError::Parse(alloc::format!("{e}")))?;
@@ -261,7 +301,7 @@ impl<P: Clone> Catalog<P> {
         }
 
         let mut rows = Vec::with_capacity(doc.sleeves.len());
-        for sleeve in &doc.sleeves {
+        for (sleeve_index, sleeve) in doc.sleeves.iter().enumerate() {
             let mut key = Key::EMPTY;
             for n in &sleeve.when_exactly {
                 key = key.union(self.resolve_bit(n)?);
@@ -274,6 +314,11 @@ impl<P: Clone> Catalog<P> {
                 let id = self
                     .knob_id(kname)
                     .ok_or_else(|| FoldError::UnknownName(kname.clone()))?;
+                if !val.is_finite() {
+                    return Err(FoldError::Parse(alloc::format!(
+                        "sleeves[{sleeve_index}].knobs: knob {kname:?} must be finite, got {val}"
+                    )));
+                }
                 knobs.values[id.index()] = Some(*val);
             }
             rows.push((
@@ -540,6 +585,114 @@ sleeves:
         }
         let yaml = "scores:\n  OnTarget:\n    enable_by: [HighConf]\n";
         assert!(matches!(cat().fold_yaml(yaml), Err(FoldError::Parse(_))));
+    }
+
+    fn check_finite_knobs(
+        document: impl Fn(&str) -> String,
+        fold: impl Fn(&Catalog<Play>, &str) -> Result<Policy<Play>, FoldError>,
+    ) {
+        let c = cat();
+        let power = c.knob_id("power").unwrap();
+        for (text, expected) in [
+            ("0.0", 0.0f64),
+            ("-0.0", -0.0),
+            ("1", 1.0),
+            ("-1", -1.0),
+            ("0.8", 0.8),
+            ("-42.5", -42.5),
+            ("1.7976931348623157e308", f64::MAX),
+            ("-1.7976931348623157e308", f64::MIN),
+            ("5e-324", 5e-324),
+        ] {
+            let policy = fold(&c, &document(text))
+                .unwrap_or_else(|e| panic!("{text}: expected a finite knob, got {e:?}"));
+            let actual = policy
+                .rows
+                .iter()
+                .find(|(_, sleeve)| sleeve.observe_only)
+                .and_then(|(_, sleeve)| sleeve.knobs.get(power))
+                .unwrap();
+            assert_eq!(actual.to_bits(), expected.to_bits(), "{text}");
+        }
+    }
+
+    fn check_non_finite_knobs(
+        document: impl Fn(&str, &str) -> String,
+        fold: impl Fn(&Catalog<Play>, &str) -> Result<Policy<Play>, FoldError>,
+        values: &[(&str, &str)],
+    ) {
+        let c = cat().knob("speed");
+        for &(text, shown) in values {
+            for knob in ["power", "speed"] {
+                let src = document(knob, text);
+                let err = fold(&c, &src).expect_err(&src);
+                let expected =
+                    alloc::format!("sleeves[1].knobs: knob {knob:?} must be finite, got {shown}");
+                assert_eq!(err, FoldError::Parse(expected.clone()), "{src}");
+                assert_eq!(
+                    alloc::format!("{err}"),
+                    alloc::format!("fold parse: {expected}")
+                );
+            }
+        }
+    }
+
+    fn yaml_knob(knob: &str, value: &str) -> String {
+        alloc::format!(
+            "sleeves:\n  - when_exactly: [Engage]\n    play: Scan\n    knobs: {{power: 0.5}}\n  - when_exactly: []\n    play: Fire\n    observe_only: true\n    knobs:\n      {knob}: {value}\n"
+        )
+    }
+
+    fn toml_knob(knob: &str, value: &str) -> String {
+        alloc::format!(
+            "[[sleeves]]\nwhen_exactly = [\"Engage\"]\nplay = \"Scan\"\nknobs = {{ power = 0.5 }}\n\n[[sleeves]]\nwhen_exactly = []\nplay = \"Fire\"\nobserve_only = true\nknobs = {{ {knob} = {value} }}\n"
+        )
+    }
+
+    #[test]
+    fn yaml_refuses_non_finite_knobs() {
+        check_non_finite_knobs(
+            yaml_knob,
+            Catalog::fold_yaml,
+            &[
+                (".nan", "NaN"),
+                (".NaN", "NaN"),
+                (".NAN", "NaN"),
+                (".inf", "inf"),
+                ("+.inf", "inf"),
+                (".Inf", "inf"),
+                (".INF", "inf"),
+                ("-.inf", "-inf"),
+                ("-.Inf", "-inf"),
+                ("-.INF", "-inf"),
+            ],
+        );
+    }
+
+    #[test]
+    fn toml_refuses_non_finite_knobs() {
+        check_non_finite_knobs(
+            toml_knob,
+            Catalog::fold_toml,
+            &[
+                ("nan", "NaN"),
+                ("+nan", "NaN"),
+                ("-nan", "NaN"),
+                ("inf", "inf"),
+                ("+inf", "inf"),
+                ("-inf", "-inf"),
+            ],
+        );
+    }
+
+    #[test]
+    fn yaml_keeps_finite_knobs() {
+        check_finite_knobs(|v| yaml_knob("power", v), Catalog::fold_yaml);
+    }
+
+    #[test]
+    fn toml_keeps_finite_knobs() {
+        check_finite_knobs(|v| toml_knob("power", v), Catalog::fold_toml);
     }
 
     #[test]
