@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `Catalog::fold_toml` now refuses positional arrays in place of a score or a sleeve with `FoldError::Parse`, matching `Catalog::fold_yaml`. These records must be tables with named fields: standard tables, inline tables and dotted keys still work, as do the arrays used for `sleeves`, `when_exactly`, `enabled_by` and `disarm_when`.
 - Docs: the README says that downstream users on Rust 1.80 with feature `fold` must pin `indexmap` to 2.11.4, because newer `indexmap` releases need Rust 1.82 or later.
 
 ### Fixed
