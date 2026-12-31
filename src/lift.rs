@@ -22,8 +22,14 @@ use alloc::vec::Vec;
 
 /// What lift may emit after inspecting a revision.
 ///
-/// One pulse may have several category changes. Prefer [`Lifted::into_msgs`]
-/// over matching a single [`Lifted::Msg`]. Not `Copy` (`Batch` holds a `Vec`).
+#[cfg_attr(
+    feature = "alloc",
+    doc = " One pulse may have several category changes. Prefer [`Lifted::into_msgs`]\n over matching a single [`Lifted::Msg`]. Not `Copy` (`Batch` holds a `Vec`)."
+)]
+#[cfg_attr(
+    not(feature = "alloc"),
+    doc = " One pulse may have several category changes. With the `alloc` feature,\n prefer `Lifted::into_msgs` over matching a single [`Lifted::Msg`].\n Not `Copy` (`Batch` holds a `Vec`)."
+)]
 #[must_use]
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -95,7 +101,11 @@ impl<K, F> Revision<K, F> {
 ///
 /// Implementations should be pure. No I/O. No `apply`. The Executive calls
 /// `lift` *after* `BeliefStore::revise` and *before* `IntentionMachine::apply`
-/// (once per message in [`Lifted::Batch`]).
+#[cfg_attr(feature = "alloc", doc = " (once per message in [`Lifted::Batch`]).")]
+#[cfg_attr(
+    not(feature = "alloc"),
+    doc = " (once per message in `Lifted::Batch`, which requires the `alloc` feature)."
+)]
 /// [`crate::step_entity`] is a different door (policy ROM) and does not call
 /// `apply` either.
 pub trait Lift {
