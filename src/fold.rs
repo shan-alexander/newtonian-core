@@ -6,7 +6,8 @@
 //! so do unknown fields: a misspelled `enabled_by` or `observe_only` is an
 //! error, never an ungated score or a live sleeve. A YAML `scores` or `knobs`
 //! map that repeats a key is refused with [`FoldError::DuplicateMapKey`]
-//! instead of keeping only the last value. YAML uses
+//! instead of keeping only the last value. In both formats, scores and
+//! sleeves are mappings of named fields, not positional arrays. YAML uses
 //! `serde_yaml` 0.9 (MSRV 1.80); TOML is `toml` 0.8.
 //!
 //! rustbrain: [[docs/adr/0018-fold-yaml-once-never-interpret-topology]]
@@ -283,13 +284,20 @@ impl<P> Catalog<P> {
 impl<P: Clone> Catalog<P> {
     /// Compile TOML once. The string is dropped; `step` never sees it.
     ///
+    /// Each score in `scores` and each sleeve in `sleeves` must be a table with
+    /// named fields (a standard table, an inline table, or dotted keys), as in
+    /// [`Catalog::fold_yaml`]. Positional arrays are not accepted for these
+    /// records. `sleeves`, `when_exactly`, `enabled_by` and `disarm_when` remain
+    /// arrays.
+    ///
     /// Every knob must be finite, as in [`Catalog::fold_yaml`].
     ///
     /// # Errors
     ///
     /// Returns [`FoldError::Parse`] if the document does not deserialize, has
-    /// an unknown field, or sets a knob to NaN or positive or negative
-    /// infinity. The folded policy may also fail the catalog checks.
+    /// an unknown field, gives a score or sleeve as a positional array, or sets
+    /// a knob to NaN or positive or negative infinity. The folded policy may
+    /// also fail the catalog checks.
     ///
     /// ```
     /// use newtonian_core::{Catalog, FoldError};
@@ -300,6 +308,10 @@ impl<P: Clone> Catalog<P> {
     ///
     /// let infinite = doc.replace("0.8", "inf");
     /// assert!(matches!(catalog.fold_toml(&infinite), Err(FoldError::Parse(_))));
+    ///
+    /// // A sleeve must name its fields; a positional array is refused.
+    /// let positional = r#"sleeves = [[[], "Scan"]]"#;
+    /// assert!(matches!(catalog.fold_toml(positional), Err(FoldError::Parse(_))));
     /// ```
     pub fn fold_toml(&self, src: &str) -> Result<Policy<P>, FoldError> {
         let doc: RawDoc =
@@ -559,6 +571,75 @@ struct RawSleeve {
     observe_only: bool,
 }
 
+// TOML passes arrays to serde's derived struct visitors, which read them as
+// positional fields. Scores and sleeves must instead be tables of named fields,
+// as they already are in YAML. Forward original maps to preserve all field checks.
+trait NamedRecord {
+    const EXPECTED: &'static str;
+}
+
+impl NamedRecord for RawScore {
+    const EXPECTED: &'static str = "a score table with named fields";
+}
+
+impl NamedRecord for RawSleeve {
+    const EXPECTED: &'static str = "a sleeve table with named fields";
+}
+
+struct NamedTable<T>(T);
+
+impl<'de, T> Deserialize<'de> for NamedTable<T>
+where
+    T: Deserialize<'de> + NamedRecord,
+{
+    fn deserialize<D>(d: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct TableVisitor<T>(core::marker::PhantomData<T>);
+
+        impl<'de, T> serde::de::Visitor<'de> for TableVisitor<T>
+        where
+            T: Deserialize<'de> + NamedRecord,
+        {
+            type Value = T;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(T::EXPECTED)
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+            }
+        }
+
+        if YAML_MAP_CHECK.with(|state| state.borrow().is_some()) {
+            // Keep YAML's existing deserialization and error messages.
+            return T::deserialize(d).map(NamedTable);
+        }
+        d.deserialize_map(TableVisitor(core::marker::PhantomData))
+            .map(NamedTable)
+    }
+}
+
+// Lets the shared map deserializer read scores through NamedTable without
+// collecting into another map or changing how knobs are read.
+trait MapValue<'de>: Sized {
+    fn read<A: serde::de::MapAccess<'de>>(access: &mut A) -> Result<Self, A::Error>;
+}
+
+impl<'de> MapValue<'de> for f64 {
+    fn read<A: serde::de::MapAccess<'de>>(access: &mut A) -> Result<Self, A::Error> {
+        access.next_value()
+    }
+}
+
+impl<'de> MapValue<'de> for RawScore {
+    fn read<A: serde::de::MapAccess<'de>>(access: &mut A) -> Result<Self, A::Error> {
+        access.next_value::<NamedTable<Self>>().map(|table| table.0)
+    }
+}
+
 // Serde errors carry only text. Keep the structured duplicate error beside the
 // parser for the duration of one YAML fold, without parsing a message back.
 std::thread_local! {
@@ -616,14 +697,14 @@ where
 fn deserialize_map<'de, D, V>(d: D, location: PolicyMap) -> Result<BTreeMap<String, V>, D::Error>
 where
     D: serde::Deserializer<'de>,
-    V: Deserialize<'de>,
+    V: MapValue<'de>,
 {
     struct MapVisitor<V> {
         location: PolicyMap,
         value: core::marker::PhantomData<V>,
     }
 
-    impl<'de, V: Deserialize<'de>> serde::de::Visitor<'de> for MapVisitor<V> {
+    impl<'de, V: MapValue<'de>> serde::de::Visitor<'de> for MapVisitor<V> {
         type Value = BTreeMap<String, V>;
 
         fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -639,7 +720,7 @@ where
             while let Some(key) = access.next_key::<String>()? {
                 match values.entry(key) {
                     alloc::collections::btree_map::Entry::Vacant(entry) => {
-                        entry.insert(access.next_value()?);
+                        entry.insert(V::read(&mut access)?);
                     }
                     alloc::collections::btree_map::Entry::Occupied(mut entry) => {
                         if strict {
@@ -655,7 +736,7 @@ where
                             });
                             return Err(serde::de::Error::custom(message));
                         }
-                        entry.insert(access.next_value()?);
+                        entry.insert(V::read(&mut access)?);
                     }
                 }
             }
@@ -693,8 +774,8 @@ where
                     .min(4096 / core::mem::size_of::<RawSleeve>()),
             );
             loop {
-                match access.next_element::<RawSleeve>() {
-                    Ok(Some(sleeve)) => sleeves.push(sleeve),
+                match access.next_element::<NamedTable<RawSleeve>>() {
+                    Ok(Some(NamedTable(sleeve))) => sleeves.push(sleeve),
                     Ok(None) => return Ok(sleeves),
                     Err(error) => {
                         YAML_MAP_CHECK.with(|state| {
@@ -1136,5 +1217,136 @@ enabled_by = ["Engage"]
             c.fold_toml("[scores.HighConf]\n[scores.HighConf]\n"),
             Err(FoldError::Parse(_))
         ));
+    }
+
+    #[test]
+    fn toml_refuses_positional_scores_and_sleeves() {
+        let c = cat();
+        for (src, expected) in [
+            ("[scores]\nHighConf = []\n", "a score table"),
+            ("[scores]\nHighConf = [2, 4, 8, [], []]\n", "a score table"),
+            (
+                "scores = { HighConf = [2, 4, 8, [], []] }\n",
+                "a score table",
+            ),
+            ("scores.HighConf = []\n", "a score table"),
+            (r#"sleeves = [[[], "Scan"]]"#, "a sleeve table"),
+            (
+                r#"sleeves = [[[], "Scan", { power = 0.8 }, true]]"#,
+                "a sleeve table",
+            ),
+            (
+                r#"sleeves = [{ when_exactly = ["Engage"], play = "Scan" }, [[], "Fire"]]"#,
+                "a sleeve table",
+            ),
+        ] {
+            match c.fold_toml(src) {
+                Err(FoldError::Parse(msg)) => {
+                    assert!(msg.contains(expected), "{src}: {msg}");
+                    assert!(msg.contains("invalid type: sequence"), "{src}: {msg}");
+                }
+                other => panic!("{src}: expected a parse error, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn yaml_refuses_positional_scores_and_sleeves() {
+        let c = cat();
+        for src in [
+            "scores: {HighConf: []}",
+            "scores: {HighConf: [2, 4, 8, [], []]}",
+            "sleeves: [[[], Scan]]",
+            "sleeves: [[[], Scan, {power: 0.8}, true]]",
+        ] {
+            assert!(
+                matches!(c.fold_yaml(src), Err(FoldError::Parse(_))),
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn toml_named_tables_keep_defaults_and_lists() {
+        let c = cat();
+        let yaml = c
+            .fold_yaml(
+                r#"
+scores:
+  HighConf: {}
+  OnTarget:
+    period: 2
+    sticky: 4
+    max_age: 8
+    enabled_by: [HighConf]
+    disarm_when: [HighConf]
+sleeves:
+  - when_exactly: [Engage, HighConf]
+    play: Fire
+    knobs: {power: 0.8}
+    observe_only: true
+  - when_exactly: []
+    play: Scan
+"#,
+            )
+            .unwrap();
+        for src in [
+            r#"
+[scores.HighConf]
+
+[scores.OnTarget]
+period = 2
+sticky = 4
+max_age = 8
+enabled_by = ["HighConf"]
+disarm_when = ["HighConf"]
+
+[[sleeves]]
+when_exactly = ["Engage", "HighConf"]
+play = "Fire"
+observe_only = true
+
+[sleeves.knobs]
+power = 0.8
+
+[[sleeves]]
+when_exactly = []
+play = "Scan"
+"#,
+            r#"
+scores = { HighConf = {}, OnTarget = { period = 2, sticky = 4, max_age = 8, enabled_by = ["HighConf"], disarm_when = ["HighConf"] } }
+sleeves = [
+  { when_exactly = ["Engage", "HighConf"], play = "Fire", knobs = { power = 0.8 }, observe_only = true },
+  { when_exactly = [], play = "Scan" },
+]
+"#,
+            r#"
+scores.HighConf = {}
+scores.OnTarget.period = 2
+scores.OnTarget.sticky = 4
+scores.OnTarget.max_age = 8
+scores.OnTarget.enabled_by = ["HighConf"]
+scores.OnTarget.disarm_when = ["HighConf"]
+sleeves = [
+  { when_exactly = ["Engage", "HighConf"], play = "Fire", knobs = { power = 0.8 }, observe_only = true },
+  { when_exactly = [], play = "Scan" },
+]
+"#,
+        ] {
+            assert_eq!(c.fold_toml(src).unwrap(), yaml, "{src}");
+        }
+        assert_eq!(c.fold_toml("").unwrap(), c.fold_yaml("{}").unwrap());
+        for src in [
+            r#"sleeves = [{ when_exactly = [], play = "Scan", play = "Fire" }]"#,
+            r#"scores = { HighConf = { unknown = 1 } }"#,
+            r#"sleeves = [{ when_exactly = [] }]"#,
+            r#"scores = { HighConf = 3 }"#,
+            r#"sleeves = ["Scan"]"#,
+        ] {
+            assert!(
+                matches!(c.fold_toml(src), Err(FoldError::Parse(_))),
+                "{src}"
+            );
+        }
     }
 }
