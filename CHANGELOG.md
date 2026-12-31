@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `Catalog::fold_yaml` refuses a repeated key in `scores` or in a sleeve's `knobs` with the new `FoldError::DuplicateMapKey`, which names the map and the key. The later entry used to replace the earlier one silently, which could drop a score's `enabled_by` gate or change a knob.
 - A score with `max_age` = `u16::MAX` (65535) expires on its 65536th in-play own tick. The in-play age saturates at 65535, so the check `live_ticks > max_age` was never true and the score never expired. The age past 65535 is now tracked internally; every other `max_age` behaves as before.
 - CI builds on Rust 1.80 again: `Cargo.lock` is now committed and holds dependency versions that support the stated MSRV. Newer releases of criterion's dependencies need edition 2024. Clippy errors on 1.80 are fixed.
 - Fold rejects unknown fields in a YAML/TOML policy with `FoldError::Parse`. A misspelled `enabled_by` or `observe_only` used to be ignored, which left a score ungated or an observe-only sleeve live. Any other extra field in the document is now refused too, including extra top-level sections.
